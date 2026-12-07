@@ -41,8 +41,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Client
 			}
 			else
 			{
-				var errors = JsonConvert.DeserializeObject<ErrorData>(await response.Content.ReadAsStringAsync());
-				throw new Exception($"Error retrieving organizations: {errors.Errors[0].Title} | {errors.Errors[0].Detail}");
+				throw await CreateApiException(response, "Error retrieving organizations");
 			}
 		}
 
@@ -58,8 +57,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Client
 			}
 			else
 			{
-				var errors = JsonConvert.DeserializeObject<ErrorData>(await response.Content.ReadAsStringAsync());
-				throw new Exception($"Error retrieving product list: {errors.Errors[0].Title} | {errors.Errors[0].Detail}");
+				throw await CreateApiException(response, "Error retrieving product list");
 			}
 		}
 
@@ -89,8 +87,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Client
 				}
 				else
 				{
-					var errors = JsonConvert.DeserializeObject<ErrorData>(await response.Content.ReadAsStringAsync());
-					throw new Exception($"Error retrieving certificate list: {errors.Errors[0].Title} | {errors.Errors[0].Detail}");
+					throw await CreateApiException(response, "Error retrieving certificate list");
 				}
 			} while (!string.IsNullOrEmpty(url));
 			return new ListCertificatesResponse { Certificates = certList };
@@ -108,8 +105,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Client
 			}
 			else
 			{
-				var errors = JsonConvert.DeserializeObject<ErrorData>(await response.Content.ReadAsStringAsync());
-				throw new Exception($"Error retrieving certificate: {errors.Errors[0].Title} | {errors.Errors[0].Detail}");
+				throw await CreateApiException(response, "Error retrieving certificate");
 			}
 		}
 
@@ -125,8 +121,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Client
 			}
 			else
 			{
-				var errors = JsonConvert.DeserializeObject<ErrorData>(await response.Content.ReadAsStringAsync());
-				throw new Exception($"Error retrieving certificate product: {errors.Errors[0].Title} | {errors.Errors[0].Detail}");
+				throw await CreateApiException(response, "Error retrieving certificate product");
 			}
 		}
 
@@ -144,8 +139,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Client
 			}
 			else
 			{
-				var errors = JsonConvert.DeserializeObject<ErrorData>(await response.Content.ReadAsStringAsync());
-				throw new Exception($"Error requesting certificate: {errors.Errors[0].Title} | {errors.Errors[0].Detail}");
+				throw await CreateApiException(response, "Error requesting certificate");
 			}
 		}
 
@@ -161,8 +155,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Client
 			}
 			else
 			{
-				var errors = JsonConvert.DeserializeObject<ErrorData>(await response.Content.ReadAsStringAsync());
-				throw new Exception($"Error pulling order details: {errors.Errors[0].Title} | {errors.Errors[0].Detail}");
+				throw await CreateApiException(response, "Error pulling order details");
 			}
 		}
 
@@ -177,9 +170,39 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Client
 			}
 			else
 			{
-				var errors = JsonConvert.DeserializeObject<ErrorData>(await response.Content.ReadAsStringAsync());
-				throw new Exception($"Error revoking certificate: {errors.Errors[0].Title} | {errors.Errors[0].Detail}");
+				throw await CreateApiException(response, "Error revoking certificate");
 			}
+		}
+
+		/// <summary>
+		/// Builds an exception for a failed API call. Uses the API's error list when the body is the documented
+		/// JSON error shape; otherwise falls back to the HTTP status so a non-JSON body (e.g. an HTML 502 page)
+		/// doesn't hide the real failure behind a parsing exception.
+		/// </summary>
+		private static async Task<Exception> CreateApiException(HttpResponseMessage response, string prefix)
+		{
+			string statusText = $"HTTP {(int)response.StatusCode} {response.ReasonPhrase}".Trim();
+			string body = null;
+			try
+			{
+				body = await response.Content.ReadAsStringAsync();
+				var errors = JsonConvert.DeserializeObject<ErrorData>(body);
+				if (errors?.Errors != null && errors.Errors.Count > 0)
+				{
+					string details = string.Join("; ", errors.Errors.Select(e => $"{e.Title} | {e.Detail}"));
+					return new Exception($"{prefix}: {details} ({statusText})");
+				}
+			}
+			catch (Newtonsoft.Json.JsonException ex)
+			{
+				Logger.LogDebug($"Could not parse error response body as JSON: {ex.Message}");
+			}
+
+			if (!string.IsNullOrEmpty(body))
+			{
+				Logger.LogTrace($"Unparsed error response body: {body}");
+			}
+			return new Exception($"{prefix}: {statusText}");
 		}
 
 		public static NameshieldClient InitializeClient(NameshieldConfig config)
@@ -192,9 +215,15 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Client
 				apiEndpoint += "/";
 			}
 
+			Uri baseUri = new Uri(apiEndpoint, UriKind.Absolute);
+			if (baseUri.Scheme != Uri.UriSchemeHttps)
+			{
+				throw new Exception($"ApiUrl must use https. Refusing to send the API token to {baseUri.Scheme}://{baseUri.Authority}");
+			}
+
 			HttpClient restClient = new HttpClient()
 			{
-				BaseAddress = new Uri(apiEndpoint)
+				BaseAddress = baseUri
 			};
 
 			restClient.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", $"{config.ApiToken}");

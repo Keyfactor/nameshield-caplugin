@@ -12,7 +12,7 @@ using Newtonsoft.Json;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Diagnostics.Metrics;
+using System.Globalization;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
@@ -40,6 +40,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 		public async Task<EnrollmentResult> Enroll(string csr, string subject, Dictionary<string, string[]> san, EnrollmentProductInfo productInfo, RequestFormat requestFormat, EnrollmentType enrollmentType)
 		{
 			_logger.MethodEntry(LogLevel.Debug);
+			EnsureEnabled();
 			NameshieldClient client = NameshieldClient.InitializeClient(_config);
 
 			var allProducts = Task.Run(async () => await client.ListProducts()).Result;
@@ -47,7 +48,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 			string productId = null;
 			foreach (var product in allProducts.Products)
 			{
-				if (string.Equals(product.Attributes.Name, productInfo.ProductID))
+				if (string.Equals(product.Attributes.Name, productInfo.ProductID, StringComparison.OrdinalIgnoreCase))
 				{
 					_logger.LogTrace($"Found {productInfo.ProductID} product, using ID {product.Id}");
 					productId = product.Id;
@@ -120,16 +121,21 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 				string certId = priorCertReqID.Split('-')[0];
 
 				var certResponse = Task.Run(async () => await client.GetCertificate(certId)).Result;
-				if (certResponse.Certificate.Attributes.CanRenewAt != null)
+				// Default to reissue: a certificate with no (or unparseable) can_renew_at cannot be renewed yet.
+				orderAction = "reissue";
+				string canRenewAtRaw = certResponse.Certificate.Attributes.CanRenewAt;
+				if (!string.IsNullOrEmpty(canRenewAtRaw))
 				{
-					DateTime canRenewDT = DateTime.Parse(certResponse.Certificate.Attributes.CanRenewAt);
-					if (canRenewDT < DateTime.UtcNow)
+					if (DateTimeOffset.TryParse(canRenewAtRaw, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out DateTimeOffset canRenewAt))
 					{
-						orderAction = "renew";
+						if (canRenewAt <= DateTimeOffset.UtcNow)
+						{
+							orderAction = "renew";
+						}
 					}
 					else
 					{
-						orderAction = "reissue";
+						_logger.LogWarning($"Could not parse can_renew_at value '{canRenewAtRaw}' for certificate {certId}; defaulting to reissue.");
 					}
 				}
 
@@ -197,7 +203,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 				[Constants.Config.CA.API_TOKEN] = new PropertyConfigInfo()
 				{
 					Comments = "The Bearer token to use to authenticate to the Nameshield API",
-					Hidden = false,
+					Hidden = true,
 					DefaultValue = "",
 					Type = "String"
 				},
@@ -213,6 +219,11 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 
 		public List<string> GetProductIds()
 		{
+			if (!_config.Enabled)
+			{
+				_logger.LogWarning("The CA is currently in the Disabled state. Returning no product IDs.");
+				return new List<string>();
+			}
 			NameshieldClient client = NameshieldClient.InitializeClient(_config);
 
 			var productList = Task.Run(async () => await client.ListProducts()).Result;
@@ -227,6 +238,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 
 		public async Task<AnyCAPluginCertificate> GetSingleRecord(string caRequestID)
 		{
+			EnsureEnabled();
 			NameshieldClient client = NameshieldClient.InitializeClient(_config);
 			var idParts = caRequestID.Split('-').ToList();
 			if (idParts.Count == 1)
@@ -303,6 +315,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 
 		public async Task<int> Revoke(string caRequestID, string hexSerialNumber, uint revocationReason)
 		{
+			EnsureEnabled();
 			NameshieldClient client = NameshieldClient.InitializeClient(_config);
 
 			var response = Task.Run(async () => await client.RevokeCertificate(hexSerialNumber)).Result;
@@ -316,6 +329,12 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 
 		public async Task Synchronize(BlockingCollection<AnyCAPluginCertificate> blockingBuffer, DateTime? lastSync, bool fullSync, CancellationToken cancelToken)
 		{
+			if (!_config.Enabled)
+			{
+				_logger.LogWarning("The CA is currently in the Disabled state. Skipping synchronization.");
+				blockingBuffer.CompleteAdding();
+				return;
+			}
 			NameshieldClient client = NameshieldClient.InitializeClient(_config);
 
 			var certs = Task.Run(async () => await client.ListCertificates()).Result;
@@ -357,6 +376,12 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 			List<string> errors = new List<string>();
 			errors.Add(ValidateConfigurationKey(connectionInfo, Constants.Config.CA.API_URL));
 			errors.Add(ValidateConfigurationKey(connectionInfo, Constants.Config.CA.API_TOKEN));
+			if (connectionInfo.TryGetValue(Constants.Config.CA.API_URL, out object apiUrlValue)
+				&& !string.IsNullOrWhiteSpace(apiUrlValue?.ToString())
+				&& !(Uri.TryCreate(apiUrlValue.ToString(), UriKind.Absolute, out Uri apiUri) && apiUri.Scheme == Uri.UriSchemeHttps))
+			{
+				errors.Add($"{Constants.Config.CA.API_URL} must be an absolute https:// URL so the API token is not sent in cleartext");
+			}
 
 			_logger.MethodExit(LogLevel.Debug);
 			if (errors.Any(s => !string.IsNullOrEmpty(s)))
@@ -406,6 +431,14 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 			if (!allowedDuration)
 			{
 				throw new Exception($"Product ID {productInfo.ProductID} has an invalid lifetime value {lifetime}. Valid values for this product are: {string.Join(',', foundProduct.Attributes.Durations)}");
+			}
+		}
+
+		private void EnsureEnabled()
+		{
+			if (!_config.Enabled)
+			{
+				throw new Exception("The CA is currently in the Disabled state. It must be Enabled to perform operations.");
 			}
 		}
 
