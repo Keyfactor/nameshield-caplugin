@@ -34,11 +34,22 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.API
 
 		public string GetOrderData()
 		{
+			// Only renew/reissue orders reference an existing certificate; omit the relationship otherwise
+			// instead of sending {"data":{"type":null,"id":null}}.
+			if (string.IsNullOrEmpty(data.relationships?.certificate?.data?.id))
+			{
+				data.relationships.certificate = null;
+			}
+
 			var orderData = new
 			{
 				data = data
 			};
-			return System.Text.Json.JsonSerializer.Serialize(orderData);
+			var options = new System.Text.Json.JsonSerializerOptions
+			{
+				DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+			};
+			return System.Text.Json.JsonSerializer.Serialize(orderData, options);
 		}
 
 

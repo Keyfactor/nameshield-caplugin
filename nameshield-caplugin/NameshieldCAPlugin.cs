@@ -12,7 +12,7 @@ using Newtonsoft.Json;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Diagnostics.Metrics;
+using System.Globalization;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
@@ -40,6 +40,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 		public async Task<EnrollmentResult> Enroll(string csr, string subject, Dictionary<string, string[]> san, EnrollmentProductInfo productInfo, RequestFormat requestFormat, EnrollmentType enrollmentType)
 		{
 			_logger.MethodEntry(LogLevel.Debug);
+			EnsureEnabled();
 			NameshieldClient client = NameshieldClient.InitializeClient(_config);
 
 			var allProducts = Task.Run(async () => await client.ListProducts()).Result;
@@ -47,7 +48,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 			string productId = null;
 			foreach (var product in allProducts.Products)
 			{
-				if (string.Equals(product.Attributes.Name, productInfo.ProductID))
+				if (string.Equals(product.Attributes.Name, productInfo.ProductID, StringComparison.OrdinalIgnoreCase))
 				{
 					_logger.LogTrace($"Found {productInfo.ProductID} product, using ID {product.Id}");
 					productId = product.Id;
@@ -94,7 +95,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 			{
 				throw new Exception($"No organization provided in attributes or subject that matches an organization in the Nameshield account");
 			}
-			var lifetime = productInfo.ProductParameters[Constants.Config.Template.LIFETIME];
+			var lifetime = GetRequiredParameter(productInfo, Constants.Config.Template.LIFETIME);
 
 			CertificateRequest request = new CertificateRequest();
 			request.data.type = "order";
@@ -110,7 +111,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 			// Determine if we should do a renew or a reissue
 			if (enrollmentType == EnrollmentType.RenewOrReissue)
 			{
-				string priorCertSnString = productInfo.ProductParameters["PriorCertSN"];
+				string priorCertSnString = GetRequiredParameter(productInfo, "PriorCertSN");
 				var priorCertReqID = await _certificateDataReader.GetRequestIDBySerialNumber(priorCertSnString);
 				if (string.IsNullOrEmpty(priorCertReqID))
 				{
@@ -120,16 +121,21 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 				string certId = priorCertReqID.Split('-')[0];
 
 				var certResponse = Task.Run(async () => await client.GetCertificate(certId)).Result;
-				if (certResponse.Certificate.Attributes.CanRenewAt != null)
+				// Default to reissue: a certificate with no (or unparseable) can_renew_at cannot be renewed yet.
+				orderAction = "reissue";
+				string canRenewAtRaw = certResponse.Certificate.Attributes.CanRenewAt;
+				if (!string.IsNullOrEmpty(canRenewAtRaw))
 				{
-					DateTime canRenewDT = DateTime.Parse(certResponse.Certificate.Attributes.CanRenewAt);
-					if (canRenewDT < DateTime.UtcNow)
+					if (DateTimeOffset.TryParse(canRenewAtRaw, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out DateTimeOffset canRenewAt))
 					{
-						orderAction = "renew";
+						if (canRenewAt <= DateTimeOffset.UtcNow)
+						{
+							orderAction = "renew";
+						}
 					}
 					else
 					{
-						orderAction = "reissue";
+						_logger.LogWarning($"Could not parse can_renew_at value '{canRenewAtRaw}' for certificate {certId}; defaulting to reissue.");
 					}
 				}
 
@@ -141,11 +147,15 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 
 			var response = Task.Run(async () => await client.RequestCertificate(request)).Result;
 
-			var status = response.Order.Attributes.Status;
+			var status = response.Order?.Attributes?.Status;
+			if (string.IsNullOrEmpty(status))
+			{
+				throw new Exception($"Nameshield returned an order without a status for subject {subject}");
+			}
 
 			if (string.Equals(status, "rejected", StringComparison.OrdinalIgnoreCase))
 			{
-				throw new Exception($"Certificate request for subect {subject} was rejected");
+				throw new Exception($"Certificate request for subject {subject} was rejected");
 			}
 			int time = 1;
 			while (string.Equals(status, "checked_out", StringComparison.OrdinalIgnoreCase) && time <= 10)
@@ -158,12 +168,18 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 				status = response.Order.Attributes.Status;
 			}
 
+			string orderCertId = response.Order.Relationships?.Certificate?.Data?.id;
+			if (string.IsNullOrEmpty(orderCertId))
+			{
+				throw new Exception($"Nameshield order {response.Order.Id} for subject {subject} did not reference a certificate.");
+			}
+
 			if (!string.Equals(status, "delivered", StringComparison.OrdinalIgnoreCase))
 			{
-				_logger.LogTrace($"Cert request submitted successfully but not delivered, will be picked up by a fugure sync once it is issued.");
+				_logger.LogTrace($"Cert request submitted successfully but not delivered, will be picked up by a future sync once it is issued.");
 				return new EnrollmentResult
 				{
-					CARequestID = response.Order.Relationships.Certificate.Data.id,
+					CARequestID = orderCertId,
 					Status = (int)EndEntityStatus.EXTERNALVALIDATION,
 					StatusMessage = "Certificate is pending issuance and will be picked up by a future sync."
 				};
@@ -171,7 +187,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 			_logger.LogTrace($"Certificate enrolled successfully");
 
 			//Use placeholder for the serial number part of the req ID, which will be retrieved by GetSingleRecord.
-			var reqId = $"{response.Order.Relationships.Certificate.Data.id}-XXXXXXXX";
+			var reqId = $"{orderCertId}-XXXXXXXX";
 			var cert = GetSingleRecord(reqId).Result;
 			
 			return new EnrollmentResult
@@ -189,7 +205,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 			{
 				[Constants.Config.CA.API_URL] = new PropertyConfigInfo()
 				{
-					Comments = "The base URL to send API requests to. Standard URLs are https://api.nameshield.net/ for production environment, and https://ote-api.nameshield.net/ for test and development",
+					Comments = "The base URL to send API requests to. Standard URLs are https://api.nameshield.net/ for production environment, and https://ote-api.nameshield.net/ for test and development. The URL must use https; http URLs are rejected so the API token is never sent in cleartext",
 					Hidden = false,
 					DefaultValue = "https://ote-api.nameshield.net/",
 					Type = "String"
@@ -197,7 +213,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 				[Constants.Config.CA.API_TOKEN] = new PropertyConfigInfo()
 				{
 					Comments = "The Bearer token to use to authenticate to the Nameshield API",
-					Hidden = false,
+					Hidden = true,
 					DefaultValue = "",
 					Type = "String"
 				},
@@ -213,6 +229,11 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 
 		public List<string> GetProductIds()
 		{
+			if (!_config.Enabled)
+			{
+				_logger.LogWarning("The CA is currently in the Disabled state. Returning no product IDs.");
+				return new List<string>();
+			}
 			NameshieldClient client = NameshieldClient.InitializeClient(_config);
 
 			var productList = Task.Run(async () => await client.ListProducts()).Result;
@@ -227,6 +248,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 
 		public async Task<AnyCAPluginCertificate> GetSingleRecord(string caRequestID)
 		{
+			EnsureEnabled();
 			NameshieldClient client = NameshieldClient.InitializeClient(_config);
 			var idParts = caRequestID.Split('-').ToList();
 			if (idParts.Count == 1)
@@ -285,6 +307,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 			{
 				_logger.LogWarning($"The CA is currently in the Disabled state. It must be Enabled to perform operations. Skipping connectivity test...");
 				_logger.MethodExit(LogLevel.Debug);
+				return;
 			}
 
 			try
@@ -302,6 +325,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 
 		public async Task<int> Revoke(string caRequestID, string hexSerialNumber, uint revocationReason)
 		{
+			EnsureEnabled();
 			NameshieldClient client = NameshieldClient.InitializeClient(_config);
 
 			var response = Task.Run(async () => await client.RevokeCertificate(hexSerialNumber)).Result;
@@ -315,39 +339,62 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 
 		public async Task Synchronize(BlockingCollection<AnyCAPluginCertificate> blockingBuffer, DateTime? lastSync, bool fullSync, CancellationToken cancelToken)
 		{
+			if (!_config.Enabled)
+			{
+				_logger.LogWarning("The CA is currently in the Disabled state. Skipping synchronization.");
+				blockingBuffer.CompleteAdding();
+				return;
+			}
 			NameshieldClient client = NameshieldClient.InitializeClient(_config);
 
-			var certs = Task.Run(async () => await client.ListCertificates()).Result;
-
-			foreach (var cert in certs.Certificates)
+			// Always complete the buffer, even on failure or cancellation, so the consumer never waits forever.
+			try
 			{
-				var certObj = Task.Run(async () => await client.GetCertificate(cert.Id)).Result;
-				var certProduct = Task.Run(async () => await client.GetCertificateProduct(cert.Id)).Result;
-				int status = ConvertToKeyfactorStatus(cert.Attributes.Status, cert.Id);
-				if (status == (int)EndEntityStatus.EXTERNALVALIDATION)
-				{
-					_logger.LogInformation($"Cert request with cert ID {cert.Id} is still waiting for issuance.");
-					continue;
-				}
-				if (string.IsNullOrEmpty(cert.Attributes.Pem))
-				{
-					_logger.LogInformation($"Cert request with cert ID {cert.Id} has no PEM data. Skipping...");
-					continue;
-				}
-				
-				var newCert = new AnyCAPluginCertificate()
-				{
-					CARequestID = $"{cert.Id}-{cert.Attributes.Serial}",
-					OldCARequestID = $"{cert.Id}",
-					ProductID = certProduct.CertificateProduct.Attributes.Name,
-					Status = status,
-					Certificate = cert.Attributes.Pem,
-					RevocationDate = (status == (int)EndEntityStatus.REVOKED) ? DateTime.UtcNow : null
-				};
+				var certs = Task.Run(async () => await client.ListCertificates()).Result;
 
-				blockingBuffer.Add(newCert);
+				foreach (var cert in certs.Certificates)
+				{
+					cancelToken.ThrowIfCancellationRequested();
+					try
+					{
+						int status = ConvertToKeyfactorStatus(cert.Attributes.Status, cert.Id);
+						if (status == (int)EndEntityStatus.EXTERNALVALIDATION)
+						{
+							_logger.LogInformation($"Cert request with cert ID {cert.Id} is still waiting for issuance.");
+							continue;
+						}
+						if (string.IsNullOrEmpty(cert.Attributes.Pem))
+						{
+							_logger.LogInformation($"Cert request with cert ID {cert.Id} has no PEM data. Skipping...");
+							continue;
+						}
+
+						// Only fetch the product for certificates we will actually return.
+						var certProduct = Task.Run(async () => await client.GetCertificateProduct(cert.Id)).Result;
+				
+						var newCert = new AnyCAPluginCertificate()
+						{
+							CARequestID = $"{cert.Id}-{cert.Attributes.Serial}",
+							OldCARequestID = $"{cert.Id}",
+							ProductID = certProduct.CertificateProduct.Attributes.Name,
+							Status = status,
+							Certificate = cert.Attributes.Pem,
+							RevocationDate = (status == (int)EndEntityStatus.REVOKED) ? DateTime.UtcNow : null
+						};
+
+						blockingBuffer.Add(newCert);
+					}
+					catch (Exception ex) when (ex is not OperationCanceledException)
+					{
+						// One bad certificate (e.g. an unknown status) must not abort the whole sync.
+						_logger.LogError($"Skipping certificate {cert.Id} during synchronization: {ex.Message}");
+					}
+				}
 			}
-			blockingBuffer.CompleteAdding();
+			finally
+			{
+				blockingBuffer.CompleteAdding();
+			}
 		}
 
 		public async Task ValidateCAConnectionInfo(Dictionary<string, object> connectionInfo)
@@ -356,11 +403,17 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 			List<string> errors = new List<string>();
 			errors.Add(ValidateConfigurationKey(connectionInfo, Constants.Config.CA.API_URL));
 			errors.Add(ValidateConfigurationKey(connectionInfo, Constants.Config.CA.API_TOKEN));
+			if (connectionInfo.TryGetValue(Constants.Config.CA.API_URL, out object apiUrlValue)
+				&& !string.IsNullOrWhiteSpace(apiUrlValue?.ToString())
+				&& !(Uri.TryCreate(apiUrlValue.ToString(), UriKind.Absolute, out Uri apiUri) && apiUri.Scheme == Uri.UriSchemeHttps))
+			{
+				errors.Add($"{Constants.Config.CA.API_URL} must be an absolute https:// URL so the API token is not sent in cleartext");
+			}
 
 			_logger.MethodExit(LogLevel.Debug);
 			if (errors.Any(s => !string.IsNullOrEmpty(s)))
 			{
-				throw new Exception(string.Join("|", errors.All(s => !string.IsNullOrEmpty(s))));
+				throw new Exception(string.Join("|", errors.Where(s => !string.IsNullOrEmpty(s))));
 			}
 		}
 
@@ -387,10 +440,12 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 			{
 				throw new Exception($"Product ID {productInfo.ProductID} was not found in the list of valid products.");
 			}
-			string lifetime = productInfo.ProductParameters[Constants.Config.Template.LIFETIME];
-			if (string.IsNullOrEmpty(lifetime))
+			string lifetime = GetRequiredParameter(productInfo, Constants.Config.Template.LIFETIME);
+
+			if (foundProduct.Attributes.Durations == null || foundProduct.Attributes.Durations.Count == 0)
 			{
-				throw new Exception($"Product ID {productInfo.ProductID} is missing a required lifetime value");
+				_logger.LogWarning($"Product ID {productInfo.ProductID} does not list allowed durations; skipping lifetime validation.");
+				return;
 			}
 
 			bool allowedDuration = false;
@@ -408,9 +463,28 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 			}
 		}
 
+		private void EnsureEnabled()
+		{
+			if (!_config.Enabled)
+			{
+				throw new Exception("The CA is currently in the Disabled state. It must be Enabled to perform operations.");
+			}
+		}
+
+		private static string GetRequiredParameter(EnrollmentProductInfo productInfo, string key)
+		{
+			if (productInfo.ProductParameters == null
+				|| !productInfo.ProductParameters.TryGetValue(key, out string value)
+				|| string.IsNullOrWhiteSpace(value))
+			{
+				throw new Exception($"Product ID {productInfo.ProductID} is missing a required {key} value");
+			}
+			return value;
+		}
+
 		private static string ValidateConfigurationKey(Dictionary<string, object> connectionInfo, string key)
 		{
-			if (!connectionInfo.TryGetValue(key, out object tempValue) && tempValue != null)
+			if (!connectionInfo.TryGetValue(key, out object tempValue) || string.IsNullOrWhiteSpace(tempValue?.ToString()))
 			{
 				return $"{key} is a required configuration value";
 			}
@@ -420,7 +494,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 
 		private static int ConvertToKeyfactorStatus(string status, string certId)
 		{
-			switch (status.ToUpper())
+			switch ((status ?? string.Empty).ToUpperInvariant())
 			{
 				case "ACTIVE":
 				case "EXPIRED":
