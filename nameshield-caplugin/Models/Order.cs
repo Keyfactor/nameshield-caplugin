@@ -18,6 +18,17 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Models
 		public Order Order { get; set; }
 	}
 
+	public class OrdersData
+	{
+		[JsonPropertyName("data")]
+		[JsonProperty("data")]
+		public List<Order> Orders { get; set; }
+
+		[JsonPropertyName("links")]
+		[JsonProperty("links")]
+		public LinkData Links { get; set; }
+	}
+
 	public class Order
 	{
 		[JsonPropertyName("id")]
@@ -39,6 +50,19 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Models
 		[JsonPropertyName("can_renew_at")]
 		[JsonProperty("can_renew_at")]
 		public string CanRenewAt { get; set; }
+		[JsonPropertyName("action")]
+		[JsonProperty("action")]
+		public string Action { get; set; }
+		[JsonPropertyName("created_at")]
+		[JsonProperty("created_at")]
+		public string CreatedAt { get; set; }
+		[JsonPropertyName("updated_at")]
+		[JsonProperty("updated_at")]
+		public string UpdatedAt { get; set; }
+		// Only returned when requested with fields[order]=pem; the PEM issued by this specific order.
+		[JsonPropertyName("pem")]
+		[JsonProperty("pem")]
+		public string Pem { get; set; }
 	}
 
 	public class OrderRelationships
@@ -46,6 +70,9 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Models
 		[JsonPropertyName("certificate")]
 		[JsonProperty("certificate")]
 		public OrderCertRelationship Certificate { get; set; }
+		[JsonPropertyName("product")]
+		[JsonProperty("product")]
+		public OrderCertRelationship Product { get; set; }
 	}
 
 	public class OrderCertRelationship

@@ -14,6 +14,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading.Tasks;
 
@@ -97,7 +98,8 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 			}
 			var lifetime = GetRequiredParameter(productInfo, Constants.Config.Template.LIFETIME);
 
-			CertificateRequest request = new CertificateRequest();
+			// Fully qualified: System.Security.Cryptography.X509Certificates also defines a CertificateRequest.
+			Keyfactor.Extensions.CAPlugin.Nameshield.API.CertificateRequest request = new Keyfactor.Extensions.CAPlugin.Nameshield.API.CertificateRequest();
 			request.data.type = "order";
 			
 			request.data.attributes.csr = csr;
@@ -350,51 +352,195 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 			// Always complete the buffer, even on failure or cancellation, so the consumer never waits forever.
 			try
 			{
-				var certs = Task.Run(async () => await client.ListCertificates()).Result;
+				// Each order issues its own PEM (create, renew and reissue orders for one certificate differ),
+				// so the sync is driven by orders and each order is associated with its certificate.
+				var orders = Task.Run(async () => await client.ListOrders()).Result.Orders ?? new List<Order>();
+				_logger.LogDebug($"Found {orders.Count} orders to synchronize");
 
-				foreach (var cert in certs.Certificates)
+				// Incremental sync: only orders created or updated after lastSync are processed. A full sync, or
+				// an incremental sync with no previous sync time, processes every order.
+				DateTimeOffset? changedSince = null;
+				if (!fullSync && lastSync.HasValue)
+				{
+					DateTime lastSyncUtc = lastSync.Value.Kind == DateTimeKind.Local
+						? lastSync.Value.ToUniversalTime()
+						: DateTime.SpecifyKind(lastSync.Value, DateTimeKind.Utc);
+					changedSince = new DateTimeOffset(lastSyncUtc);
+					_logger.LogInformation($"Incremental synchronization of orders created or updated after {changedSince:O}");
+				}
+				else
+				{
+					_logger.LogInformation("Full synchronization of all orders");
+				}
+
+				// A revoke order never produces a certificate itself, but it changes the status of the certificate it
+				// belongs to. When one is new, every order of that certificate is re-synchronized so the revocation is seen.
+				var revokedSinceCertIds = new HashSet<string>();
+				if (changedSince.HasValue)
+				{
+					foreach (var order in orders)
+					{
+						string revokedCertId = order.Relationships?.Certificate?.Data?.id;
+						if (!string.IsNullOrEmpty(revokedCertId)
+							&& string.Equals(order.Attributes?.Action, "revoke", StringComparison.OrdinalIgnoreCase)
+							&& IsOrderChangedSince(order, changedSince.Value))
+						{
+							revokedSinceCertIds.Add(revokedCertId);
+						}
+					}
+				}
+				int unchanged = 0;
+
+				// Certificate details (status and current serial) fetched on demand and cached by Nameshield
+				// certificate ID, so several orders for one certificate share a single lookup.
+				var certificateCache = new Dictionary<string, Certificate>();
+				var productNames = new Dictionary<string, string>();
+				var seenThumbprints = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+				int added = 0;
+				int failed = 0;
+
+				foreach (var order in orders)
 				{
 					cancelToken.ThrowIfCancellationRequested();
 					try
 					{
-						int status = ConvertToKeyfactorStatus(cert.Attributes.Status, cert.Id);
-						if (status == (int)EndEntityStatus.EXTERNALVALIDATION)
+						string action = order.Attributes?.Action;
+						string orderStatus = order.Attributes?.Status;
+						if (string.Equals(action, "revoke", StringComparison.OrdinalIgnoreCase))
 						{
-							_logger.LogInformation($"Cert request with cert ID {cert.Id} is still waiting for issuance.");
+							_logger.LogDebug($"Order {order.Id} is a revoke order. Skipping...");
 							continue;
 						}
-						if (string.IsNullOrEmpty(cert.Attributes.Pem))
+						if (string.Equals(orderStatus, "rejected", StringComparison.OrdinalIgnoreCase)
+							|| string.Equals(orderStatus, "checked_out", StringComparison.OrdinalIgnoreCase))
 						{
-							_logger.LogInformation($"Cert request with cert ID {cert.Id} has no PEM data. Skipping...");
+							_logger.LogInformation($"Order {order.Id} has status {orderStatus} and has not issued a certificate. Skipping...");
 							continue;
 						}
 
-						// Only fetch the product for certificates we will actually return.
-						var certProduct = Task.Run(async () => await client.GetCertificateProduct(cert.Id)).Result;
-				
+						string certId = order.Relationships?.Certificate?.Data?.id;
+						if (string.IsNullOrEmpty(certId))
+						{
+							_logger.LogInformation($"Order {order.Id} does not reference a certificate. Skipping...");
+							continue;
+						}
+
+						if (changedSince.HasValue
+							&& !revokedSinceCertIds.Contains(certId)
+							&& !IsOrderChangedSince(order, changedSince.Value))
+						{
+							unchanged++;
+							continue;
+						}
+
+						if (!certificateCache.TryGetValue(certId, out Certificate certInfo))
+						{
+							certInfo = Task.Run(async () => await client.GetCertificate(certId)).Result.Certificate;
+							certificateCache[certId] = certInfo;
+						}
+						if (certInfo?.Attributes == null)
+						{
+							throw new Exception($"Certificate {certId} for order {order.Id} returned no details.");
+						}
+						int status = ConvertToKeyfactorStatus(certInfo.Attributes.Status, certId);
+						if (status == (int)EndEntityStatus.EXTERNALVALIDATION)
+						{
+							_logger.LogInformation($"Certificate {certId} (order {order.Id}) is still waiting for issuance.");
+							continue;
+						}
+
+						string pem = Task.Run(async () => await client.GetOrderPem(order.Id)).Result;
+						if (string.IsNullOrEmpty(pem))
+						{
+							_logger.LogInformation($"Order {order.Id} has no PEM data. Skipping...");
+							continue;
+						}
+
+						var (pemSerial, thumbprint) = ParseCertificateIdentifiers(pem);
+						if (!seenThumbprints.Add(thumbprint))
+						{
+							_logger.LogDebug($"Order {order.Id} returned a certificate already synchronized (thumbprint {thumbprint}). Skipping...");
+							continue;
+						}
+
+						// The order that issued the certificate's current serial keeps the ID format used by earlier
+						// versions (and by GetSingleRecord); earlier orders use the serial from their own PEM.
+						bool isCurrent = SerialsMatch(certInfo.Attributes.Serial, pemSerial);
+						string serialForId = isCurrent ? certInfo.Attributes.Serial : pemSerial;
+
+						// Cache by the order's product ID so GetCertificateProduct is called once per unique product.
+						// If an order does not report its product, fall back to caching per certificate.
+						string orderProductId = order.Relationships?.Product?.Data?.id;
+						string productKey = string.IsNullOrEmpty(orderProductId) ? $"certificate:{certId}" : $"product:{orderProductId}";
+						if (!productNames.TryGetValue(productKey, out string productName))
+						{
+							var certProduct = Task.Run(async () => await client.GetCertificateProduct(certId)).Result;
+							productName = certProduct.CertificateProduct.Attributes.Name;
+							productNames[productKey] = productName;
+						}
+
 						var newCert = new AnyCAPluginCertificate()
 						{
-							CARequestID = $"{cert.Id}-{cert.Attributes.Serial}",
-							OldCARequestID = $"{cert.Id}",
-							ProductID = certProduct.CertificateProduct.Attributes.Name,
+							CARequestID = $"{certId}-{serialForId}",
+							OldCARequestID = isCurrent ? certId : null,
+							ProductID = productName,
 							Status = status,
-							Certificate = cert.Attributes.Pem,
+							Certificate = pem,
 							RevocationDate = (status == (int)EndEntityStatus.REVOKED) ? DateTime.UtcNow : null
 						};
 
 						blockingBuffer.Add(newCert);
+						added++;
 					}
 					catch (Exception ex) when (ex is not OperationCanceledException)
 					{
-						// One bad certificate (e.g. an unknown status) must not abort the whole sync.
-						_logger.LogError($"Skipping certificate {cert.Id} during synchronization: {ex.Message}");
+						// One bad order (e.g. an unknown certificate status) must not abort the whole sync.
+						failed++;
+						_logger.LogError($"Skipping order {order.Id} during synchronization: {ex.Message}");
 					}
 				}
+
+				_logger.LogInformation($"Synchronization finished: {added} certificate(s) returned, {unchanged} order(s) unchanged since the last sync, {failed} order(s) failed.");
 			}
 			finally
 			{
 				blockingBuffer.CompleteAdding();
 			}
+		}
+
+		// True if the order was created or updated after the given time. An order with no usable timestamp is
+		// treated as changed, so it is synchronized rather than silently skipped.
+		private static bool IsOrderChangedSince(Order order, DateTimeOffset since)
+		{
+			bool foundTimestamp = false;
+			foreach (string raw in new[] { order.Attributes?.CreatedAt, order.Attributes?.UpdatedAt })
+			{
+				if (!string.IsNullOrEmpty(raw)
+					&& DateTimeOffset.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out DateTimeOffset parsed))
+				{
+					foundTimestamp = true;
+					if (parsed > since)
+					{
+						return true;
+					}
+				}
+			}
+			return !foundTimestamp;
+		}
+
+		private static (string Serial, string Thumbprint) ParseCertificateIdentifiers(string pem)
+		{
+			using var x509 = X509Certificate2.CreateFromPem(pem);
+			return (x509.SerialNumber, x509.Thumbprint);
+		}
+
+		private static bool SerialsMatch(string left, string right)
+		{
+			if (string.IsNullOrWhiteSpace(left) || string.IsNullOrWhiteSpace(right))
+			{
+				return false;
+			}
+			return string.Equals(left.Trim().TrimStart('0'), right.Trim().TrimStart('0'), StringComparison.OrdinalIgnoreCase);
 		}
 
 		public async Task ValidateCAConnectionInfo(Dictionary<string, object> connectionInfo)
