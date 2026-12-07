@@ -18,3 +18,4 @@
 * Organization and product lists are now read across all pages, so accounts with many organizations or products no longer miss entries  
 * Looking up a certificate that is still awaiting issuance now returns a pending status instead of an error  
 * Synchronization now fails with an error when every certificate it attempted failed, instead of reporting success  
+* Reissuing a certificate whose product has accept_reissue set to false now fails with a clear error  

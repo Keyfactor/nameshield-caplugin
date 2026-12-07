@@ -139,6 +139,17 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 					}
 				}
 
+				if (orderAction == "reissue")
+				{
+					// Refuse to reissue when the certificate's product does not allow it (accept_reissue is false).
+					var priorCertProduct = Task.Run(async () => await client.GetCertificateProduct(certId)).Result;
+					var priorProductAttributes = priorCertProduct.CertificateProduct?.Attributes;
+					if (priorProductAttributes?.CanReissue == false)
+					{
+						throw new Exception($"Cannot reissue certificate {certId} (serial {priorCertSnString}): product {priorProductAttributes.Name} does not accept reissue (accept_reissue is false).");
+					}
+				}
+
 				request.data.relationships.certificate.data.type = "certificate";
 				request.data.relationships.certificate.data.id = certId;
 			}
@@ -219,7 +230,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 				},
 				[Constants.Config.CA.ENABLED] = new PropertyConfigInfo()
 				{
-					Comments = "Flag to Enable or Disable gateway functionality. Diabling is primarily used to allow creation of the CA prior to configuration information being available.",
+					Comments = "Flag to Enable or Disable gateway functionality. Disabling is primarily used to allow creation of the CA prior to configuration information being available.",
 					Hidden = false,
 					DefaultValue = true,
 					Type = "Boolean"
