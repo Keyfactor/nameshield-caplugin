@@ -53,6 +53,12 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Models
 		[JsonPropertyName("action")]
 		[JsonProperty("action")]
 		public string Action { get; set; }
+		[JsonPropertyName("created_at")]
+		[JsonProperty("created_at")]
+		public string CreatedAt { get; set; }
+		[JsonPropertyName("updated_at")]
+		[JsonProperty("updated_at")]
+		public string UpdatedAt { get; set; }
 		// Only returned when requested with fields[order]=pem; the PEM issued by this specific order.
 		[JsonPropertyName("pem")]
 		[JsonProperty("pem")]

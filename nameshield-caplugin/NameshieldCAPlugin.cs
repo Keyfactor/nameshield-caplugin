@@ -356,6 +356,40 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 				var orders = Task.Run(async () => await client.ListOrders()).Result.Orders ?? new List<Order>();
 				_logger.LogDebug($"Found {orders.Count} orders to synchronize");
 
+				// Incremental sync: only orders created or updated after lastSync are processed. A full sync, or
+				// an incremental sync with no previous sync time, processes every order.
+				DateTimeOffset? changedSince = null;
+				if (!fullSync && lastSync.HasValue)
+				{
+					DateTime lastSyncUtc = lastSync.Value.Kind == DateTimeKind.Local
+						? lastSync.Value.ToUniversalTime()
+						: DateTime.SpecifyKind(lastSync.Value, DateTimeKind.Utc);
+					changedSince = new DateTimeOffset(lastSyncUtc);
+					_logger.LogInformation($"Incremental synchronization of orders created or updated after {changedSince:O}");
+				}
+				else
+				{
+					_logger.LogInformation("Full synchronization of all orders");
+				}
+
+				// A revoke order never produces a certificate itself, but it changes the status of the certificate it
+				// belongs to. When one is new, every order of that certificate is re-synchronized so the revocation is seen.
+				var revokedSinceCertIds = new HashSet<string>();
+				if (changedSince.HasValue)
+				{
+					foreach (var order in orders)
+					{
+						string revokedCertId = order.Relationships?.Certificate?.Data?.id;
+						if (!string.IsNullOrEmpty(revokedCertId)
+							&& string.Equals(order.Attributes?.Action, "revoke", StringComparison.OrdinalIgnoreCase)
+							&& IsOrderChangedSince(order, changedSince.Value))
+						{
+							revokedSinceCertIds.Add(revokedCertId);
+						}
+					}
+				}
+				int unchanged = 0;
+
 				// Certificate details (status and current serial) fetched on demand and cached by Nameshield
 				// certificate ID, so several orders for one certificate share a single lookup.
 				var certificateCache = new Dictionary<string, Certificate>();
@@ -387,6 +421,14 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 						if (string.IsNullOrEmpty(certId))
 						{
 							_logger.LogInformation($"Order {order.Id} does not reference a certificate. Skipping...");
+							continue;
+						}
+
+						if (changedSince.HasValue
+							&& !revokedSinceCertIds.Contains(certId)
+							&& !IsOrderChangedSince(order, changedSince.Value))
+						{
+							unchanged++;
 							continue;
 						}
 
@@ -457,12 +499,32 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 					}
 				}
 
-				_logger.LogInformation($"Synchronization finished: {added} certificate(s) returned, {failed} order(s) failed.");
+				_logger.LogInformation($"Synchronization finished: {added} certificate(s) returned, {unchanged} order(s) unchanged since the last sync, {failed} order(s) failed.");
 			}
 			finally
 			{
 				blockingBuffer.CompleteAdding();
 			}
+		}
+
+		// True if the order was created or updated after the given time. An order with no usable timestamp is
+		// treated as changed, so it is synchronized rather than silently skipped.
+		private static bool IsOrderChangedSince(Order order, DateTimeOffset since)
+		{
+			bool foundTimestamp = false;
+			foreach (string raw in new[] { order.Attributes?.CreatedAt, order.Attributes?.UpdatedAt })
+			{
+				if (!string.IsNullOrEmpty(raw)
+					&& DateTimeOffset.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out DateTimeOffset parsed))
+				{
+					foundTimestamp = true;
+					if (parsed > since)
+					{
+						return true;
+					}
+				}
+			}
+			return !foundTimestamp;
 		}
 
 		private static (string Serial, string Thumbprint) ParseCertificateIdentifiers(string pem)

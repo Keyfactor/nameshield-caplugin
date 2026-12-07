@@ -17,3 +17,4 @@
 * Synchronization now always completes, honors cancellation, and skips a single bad certificate instead of aborting  
 * Organization and product lists are now read across all pages, so accounts with many organizations or products no longer miss entries  
 * Synchronization is now driven by orders: each order's own PEM is retrieved and associated with its Nameshield certificate, so renewed and reissued certificates are synchronized as separate certificates  
+* Added incremental synchronization: when not a full sync, only orders created or updated since the last sync are processed (orders of a certificate with a new revoke order are re-synchronized so revocations are seen)  
