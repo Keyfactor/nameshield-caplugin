@@ -22,6 +22,12 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Client
 	{
 		private static ILogger Logger => LogHandler.GetClassLogger<NameshieldClient>();
 
+		// Shared across clients; recycling connections periodically lets DNS changes take effect.
+		private static readonly SocketsHttpHandler SharedHandler = new SocketsHttpHandler
+		{
+			PooledConnectionLifetime = TimeSpan.FromMinutes(5)
+		};
+
 		private HttpClient RestClient { get; }
 
 		public NameshieldClient(HttpClient client)
@@ -73,8 +79,11 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Client
 					string responseContent = await response.Content.ReadAsStringAsync();
 					Logger.LogTrace($"GET Certificates response: {responseContent}");
 					var responseObj = JsonConvert.DeserializeObject<CertificatesData>(responseContent);
-					certList.AddRange(responseObj.Certificates);
-					if (!string.IsNullOrEmpty(responseObj.Links.Next))
+					if (responseObj.Certificates != null)
+					{
+						certList.AddRange(responseObj.Certificates);
+					}
+					if (!string.IsNullOrEmpty(responseObj.Links?.Next))
 					{
 						Uri uri = new Uri(responseObj.Links.Next);
 						url = uri.PathAndQuery.Substring(1); // remove the leading /
@@ -209,7 +218,11 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Client
 		{
 			Logger.MethodEntry(LogLevel.Debug);
 
-			string apiEndpoint = config.ApiUrl;
+			string apiEndpoint = config?.ApiUrl;
+			if (string.IsNullOrWhiteSpace(apiEndpoint))
+			{
+				throw new Exception("ApiUrl is not configured");
+			}
 			if (!apiEndpoint.EndsWith("/"))
 			{
 				apiEndpoint += "/";
@@ -221,7 +234,8 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Client
 				throw new Exception($"ApiUrl must use https. Refusing to send the API token to {baseUri.Scheme}://{baseUri.Authority}");
 			}
 
-			HttpClient restClient = new HttpClient()
+			// Reuse one pooled handler so each call doesn't open (and leak) its own sockets.
+			HttpClient restClient = new HttpClient(SharedHandler, disposeHandler: false)
 			{
 				BaseAddress = baseUri
 			};
