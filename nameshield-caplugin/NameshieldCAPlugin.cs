@@ -22,6 +22,8 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 {
 	public class NameshieldCAPlugin : IAnyCAPlugin
 	{
+		private static readonly TimeSpan IncrementalSyncOverlap = TimeSpan.FromMinutes(5);
+
 		private NameshieldConfig _config;
 		private readonly ILogger _logger;
 		private ICertificateDataReader _certificateDataReader;
@@ -47,12 +49,14 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 			var allProducts = Task.Run(async () => await client.ListProducts()).Result;
 			_logger.LogTrace($"Found {allProducts.Products.Count} products");
 			string productId = null;
+			Product requestedProduct = null;
 			foreach (var product in allProducts.Products)
 			{
 				if (string.Equals(product.Attributes.Name, productInfo.ProductID, StringComparison.OrdinalIgnoreCase))
 				{
 					_logger.LogTrace($"Found {productInfo.ProductID} product, using ID {product.Id}");
 					productId = product.Id;
+					requestedProduct = product;
 					break;
 				}
 			}
@@ -96,23 +100,28 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 			{
 				throw new Exception($"No organization provided in attributes or subject that matches an organization in the Nameshield account");
 			}
-			var lifetime = GetRequiredParameter(productInfo, Constants.Config.Template.LIFETIME);
+			string duration = DetermineDuration(requestedProduct, productInfo);
 
 			// Fully qualified: System.Security.Cryptography.X509Certificates also defines a CertificateRequest.
 			Keyfactor.Extensions.CAPlugin.Nameshield.API.CertificateRequest request = new Keyfactor.Extensions.CAPlugin.Nameshield.API.CertificateRequest();
 			request.data.type = "order";
 			
 			request.data.attributes.csr = csr;
-			request.data.attributes.duration = lifetime;
+			request.data.attributes.duration = duration;
 			request.data.relationships.product.data.type = "product";
 			request.data.relationships.product.data.id = productId;
 			request.data.relationships.organization.data.type = "organization";
 			request.data.relationships.organization.data.id = orgId;
 
-			string orderAction = "create";
-			// Determine if we should do a renew or a reissue
-			if (enrollmentType == EnrollmentType.RenewOrReissue)
+			string orderAction;
+			if (enrollmentType == EnrollmentType.New)
 			{
+				orderAction = "create";
+			}
+			else
+			{
+				// Any other enrollment type (Renew, Reissue, RenewOrReissue) acts on an existing certificate, so a new
+				// certificate is only ever created when the type is explicitly New. Determine renew vs reissue.
 				string priorCertSnString = GetRequiredParameter(productInfo, "PriorCertSN");
 				var priorCertReqID = await _certificateDataReader.GetRequestIDBySerialNumber(priorCertSnString);
 				if (string.IsNullOrEmpty(priorCertReqID))
@@ -138,6 +147,17 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 					else
 					{
 						_logger.LogWarning($"Could not parse can_renew_at value '{canRenewAtRaw}' for certificate {certId}; defaulting to reissue.");
+					}
+				}
+
+				if (orderAction == "reissue")
+				{
+					// Refuse to reissue when the certificate's product does not allow it (accept_reissue is false).
+					var priorCertProduct = Task.Run(async () => await client.GetCertificateProduct(certId)).Result;
+					var priorProductAttributes = priorCertProduct.CertificateProduct?.Attributes;
+					if (priorProductAttributes?.CanReissue == false)
+					{
+						throw new Exception($"Cannot reissue certificate {certId} (serial {priorCertSnString}): product {priorProductAttributes.Name} does not accept reissue (accept_reissue is false).");
 					}
 				}
 
@@ -221,7 +241,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 				},
 				[Constants.Config.CA.ENABLED] = new PropertyConfigInfo()
 				{
-					Comments = "Flag to Enable or Disable gateway functionality. Diabling is primarily used to allow creation of the CA prior to configuration information being available.",
+					Comments = "Flag to Enable or Disable gateway functionality. Disabling is primarily used to allow creation of the CA prior to configuration information being available.",
 					Hidden = false,
 					DefaultValue = true,
 					Type = "Boolean"
@@ -253,16 +273,44 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 			EnsureEnabled();
 			NameshieldClient client = NameshieldClient.InitializeClient(_config);
 			var idParts = caRequestID.Split('-').ToList();
-			if (idParts.Count == 1)
-			{
-				_logger.LogWarning($"Order {caRequestID} is still awaiting delivery.");
-				throw new Exception($"Unable to retrieve certificate for order {caRequestID} as it is still awaiting delivery. The certificate will be picked up by a future sync once it is issued.");
-			}
+			// A request ID with no serial part belongs to an order that was not yet delivered when it was enrolled.
+			bool awaitingDelivery = idParts.Count == 1;
 			string certId = idParts[0];
 			var cert = Task.Run(async () => await client.GetCertificate(certId)).Result;
-			var certProduct = Task.Run(async () => await client.GetCertificateProduct(certId)).Result;
 
 			int status = ConvertToKeyfactorStatus(cert.Certificate.Attributes.Status, certId);
+			if (awaitingDelivery && status == (int)EndEntityStatus.EXTERNALVALIDATION)
+			{
+				// Still pending: report that, keeping the request ID unchanged, instead of failing. A future sync
+				// returns the certificate once it is issued.
+				_logger.LogInformation($"Order {caRequestID} is still awaiting delivery. It will be picked up by a future sync once it is issued.");
+				return new AnyCAPluginCertificate()
+				{
+					CARequestID = caRequestID,
+					Status = status
+				};
+			}
+
+			var certProduct = Task.Run(async () => await client.GetCertificateProduct(certId)).Result;
+
+			// The revocation date is the creation time of the certificate's revoke order. If it cannot be
+			// determined it is left empty rather than guessed.
+			DateTime? revocationDate = null;
+			if (status == (int)EndEntityStatus.REVOKED)
+			{
+				try
+				{
+					var certOrders = Task.Run(async () => await client.ListOrdersForCertificate(certId)).Result.Orders;
+					if (GetRevocationDates(certOrders).TryGetValue(certId, out DateTime revokedAt))
+					{
+						revocationDate = revokedAt;
+					}
+				}
+				catch (Exception ex) when (ex is not OperationCanceledException)
+				{
+					_logger.LogWarning($"Could not determine the revocation date for certificate {certId}: {ex.Message}");
+				}
+			}
 
 			return new AnyCAPluginCertificate()
 			{
@@ -270,7 +318,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 				ProductID = certProduct.CertificateProduct.Attributes.Name,
 				Status = status,
 				Certificate = cert.Certificate.Attributes.Pem,
-				RevocationDate = (status == (int)EndEntityStatus.REVOKED) ? DateTime.UtcNow : null
+				RevocationDate = revocationDate
 			};
 		}
 
@@ -294,7 +342,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 				},
 				[Constants.Config.Template.LIFETIME] = new PropertyConfigInfo()
 				{
-					Comments = "REQUIRED:The lifetime of the certificate to be issued. This should be a string in the format recognized by Nameshield (e.g. 1 year, etc.)",
+					Comments = "The lifetime of the certificate to be issued. This should be a string in the format recognized by Nameshield (e.g. 1 year, etc.). If the product allows only one duration, that duration is used and this value is not needed. If the product allows several, this value is required and must match one of them.",
 					Hidden = false,
 					DefaultValue = "1 year",
 					Type = "String"
@@ -365,8 +413,10 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 					DateTime lastSyncUtc = lastSync.Value.Kind == DateTimeKind.Local
 						? lastSync.Value.ToUniversalTime()
 						: DateTime.SpecifyKind(lastSync.Value, DateTimeKind.Utc);
-					changedSince = new DateTimeOffset(lastSyncUtc);
-					_logger.LogInformation($"Incremental synchronization of orders created or updated after {changedSince:O}");
+					// Look back slightly before lastSync so an order created or updated while the previous sync was
+					// running is not missed. Re-synchronizing an order is harmless, so a small overlap is safe.
+					changedSince = new DateTimeOffset(lastSyncUtc) - IncrementalSyncOverlap;
+					_logger.LogInformation($"Incremental synchronization of orders created or updated after {changedSince:O} (last sync {lastSyncUtc:O} minus {IncrementalSyncOverlap.TotalMinutes} minute overlap)");
 				}
 				else
 				{
@@ -391,6 +441,10 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 				}
 				int unchanged = 0;
 
+				// Revocation dates come from the revoke orders (taken from the full order list, so they are known
+				// even when the revoke order is older than lastSync). No revoke order means no revocation date.
+				var revocationDates = GetRevocationDates(orders);
+
 				// Certificate details (status and current serial) fetched on demand and cached by Nameshield
 				// certificate ID, so several orders for one certificate share a single lookup.
 				var certificateCache = new Dictionary<string, Certificate>();
@@ -398,6 +452,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 				var seenThumbprints = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 				int added = 0;
 				int failed = 0;
+				string firstError = null;
 
 				foreach (var order in orders)
 				{
@@ -442,11 +497,23 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 						{
 							throw new Exception($"Certificate {certId} for order {order.Id} returned no details.");
 						}
-						int status = ConvertToKeyfactorStatus(certInfo.Attributes.Status, certId);
+						if (!TryConvertToKeyfactorStatus(certInfo.Attributes.Status, out int status))
+						{
+							// A status this plugin does not know is not an error worth failing the whole sync for;
+							// skip the certificate and say so, so the status can be added if it should be synchronized.
+							_logger.LogWarning($"Certificate {certId} (order {order.Id}) has unrecognized status '{certInfo.Attributes.Status}'. Skipping...");
+							continue;
+						}
 						if (status == (int)EndEntityStatus.EXTERNALVALIDATION)
 						{
-							_logger.LogInformation($"Certificate {certId} (order {order.Id}) is still waiting for issuance.");
-							continue;
+							// The certificate has an order still waiting for issuance. Orders that were already delivered
+							// (e.g. the certificate being reissued) still hold valid PEMs and must not be hidden.
+							if (!string.Equals(orderStatus, "delivered", StringComparison.OrdinalIgnoreCase))
+							{
+								_logger.LogInformation($"Certificate {certId} (order {order.Id}) is still waiting for issuance.");
+								continue;
+							}
+							status = (int)EndEntityStatus.GENERATED;
 						}
 
 						string pem = Task.Run(async () => await client.GetOrderPem(order.Id)).Result;
@@ -486,7 +553,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 							ProductID = productName,
 							Status = status,
 							Certificate = pem,
-							RevocationDate = (status == (int)EndEntityStatus.REVOKED) ? DateTime.UtcNow : null
+							RevocationDate = (status == (int)EndEntityStatus.REVOKED && revocationDates.TryGetValue(certId, out DateTime revokedAt)) ? revokedAt : null
 						};
 
 						blockingBuffer.Add(newCert);
@@ -496,16 +563,52 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 					{
 						// One bad order (e.g. an unknown certificate status) must not abort the whole sync.
 						failed++;
+						firstError ??= $"order {order.Id}: {ex.Message}";
 						_logger.LogError($"Skipping order {order.Id} during synchronization: {ex.Message}");
 					}
 				}
 
 				_logger.LogInformation($"Synchronization finished: {added} certificate(s) returned, {unchanged} order(s) unchanged since the last sync, {failed} order(s) failed.");
+				if (failed > 0)
+				{
+					// Report the failure instead of finishing "successfully". An incremental sync would otherwise never
+					// retry these orders once the last-sync time moves past them.
+					throw new Exception($"Synchronization completed with {failed} failed order(s); {added} certificate(s) were returned. First error: {firstError}");
+				}
 			}
 			finally
 			{
 				blockingBuffer.CompleteAdding();
 			}
+		}
+
+		// Maps each certificate ID to the creation time (UTC) of its revoke order. If a certificate has several
+		// revoke orders the earliest one is used; rejected revoke orders and orders without a usable created_at
+		// are ignored, so a certificate with no usable revoke order simply has no entry.
+		private static Dictionary<string, DateTime> GetRevocationDates(IEnumerable<Order> orders)
+		{
+			var revocationDates = new Dictionary<string, DateTime>();
+			foreach (var order in orders)
+			{
+				string certId = order.Relationships?.Certificate?.Data?.id;
+				if (string.IsNullOrEmpty(certId)
+					|| !string.Equals(order.Attributes?.Action, "revoke", StringComparison.OrdinalIgnoreCase)
+					|| string.Equals(order.Attributes?.Status, "rejected", StringComparison.OrdinalIgnoreCase))
+				{
+					continue;
+				}
+				if (!DateTimeOffset.TryParse(order.Attributes?.CreatedAt, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out DateTimeOffset created))
+				{
+					continue;
+				}
+
+				DateTime createdUtc = created.UtcDateTime;
+				if (!revocationDates.TryGetValue(certId, out DateTime existing) || createdUtc < existing)
+				{
+					revocationDates[certId] = createdUtc;
+				}
+			}
+			return revocationDates;
 		}
 
 		// True if the order was created or updated after the given time. An order with no usable timestamp is
@@ -586,27 +689,8 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 			{
 				throw new Exception($"Product ID {productInfo.ProductID} was not found in the list of valid products.");
 			}
-			string lifetime = GetRequiredParameter(productInfo, Constants.Config.Template.LIFETIME);
-
-			if (foundProduct.Attributes.Durations == null || foundProduct.Attributes.Durations.Count == 0)
-			{
-				_logger.LogWarning($"Product ID {productInfo.ProductID} does not list allowed durations; skipping lifetime validation.");
-				return;
-			}
-
-			bool allowedDuration = false;
-			foreach (var duration in foundProduct.Attributes.Durations)
-			{
-				if (string.Equals(duration, lifetime, StringComparison.OrdinalIgnoreCase))
-				{
-					allowedDuration = true;
-					break;
-				}
-			}
-			if (!allowedDuration)
-			{
-				throw new Exception($"Product ID {productInfo.ProductID} has an invalid lifetime value {lifetime}. Valid values for this product are: {string.Join(',', foundProduct.Attributes.Durations)}");
-			}
+			// Uses the same rules as enrollment, so a template that would fail to enroll fails validation too.
+			DetermineDuration(foundProduct, productInfo);
 		}
 
 		private void EnsureEnabled()
@@ -628,6 +712,51 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 			return value;
 		}
 
+		// Chooses the certificate duration for an order from the product's allowed_durations:
+		//  - exactly one allowed duration: that duration is used (any Lifetime parameter is not needed);
+		//  - several: the Lifetime parameter must be present and match one of them (case-insensitive);
+		//  - none listed: nothing to validate against, so the Lifetime parameter is used as given.
+		// Otherwise an exception is thrown.
+		private static string DetermineDuration(Product product, EnrollmentProductInfo productInfo)
+		{
+			var allowedDurations = product?.Attributes?.Durations?.Where(d => !string.IsNullOrWhiteSpace(d)).ToList()
+				?? new List<string>();
+
+			string lifetime = null;
+			if (productInfo.ProductParameters != null
+				&& productInfo.ProductParameters.TryGetValue(Constants.Config.Template.LIFETIME, out string lifetimeValue)
+				&& !string.IsNullOrWhiteSpace(lifetimeValue))
+			{
+				lifetime = lifetimeValue.Trim();
+			}
+
+			if (allowedDurations.Count == 1)
+			{
+				return allowedDurations[0];
+			}
+
+			if (allowedDurations.Count == 0)
+			{
+				if (lifetime == null)
+				{
+					throw new Exception($"Product ID {productInfo.ProductID} lists no allowed durations and no {Constants.Config.Template.LIFETIME} value was provided.");
+				}
+				return lifetime;
+			}
+
+			if (lifetime == null)
+			{
+				throw new Exception($"Product ID {productInfo.ProductID} allows several durations, so a {Constants.Config.Template.LIFETIME} value is required. Valid values for this product are: {string.Join(", ", allowedDurations)}");
+			}
+
+			string matchedDuration = allowedDurations.FirstOrDefault(d => string.Equals(d.Trim(), lifetime, StringComparison.OrdinalIgnoreCase));
+			if (matchedDuration == null)
+			{
+				throw new Exception($"Product ID {productInfo.ProductID} has an invalid {Constants.Config.Template.LIFETIME} value {lifetime}. Valid values for this product are: {string.Join(", ", allowedDurations)}");
+			}
+			return matchedDuration;
+		}
+
 		private static string ValidateConfigurationKey(Dictionary<string, object> connectionInfo, string key)
 		{
 			if (!connectionInfo.TryGetValue(key, out object tempValue) || string.IsNullOrWhiteSpace(tempValue?.ToString()))
@@ -640,22 +769,37 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 
 		private static int ConvertToKeyfactorStatus(string status, string certId)
 		{
+			if (!TryConvertToKeyfactorStatus(status, out int keyfactorStatus))
+			{
+				throw new Exception($"Request ID {certId} has unknown status {status}");
+			}
+			return keyfactorStatus;
+		}
+
+		// Returns false for a certificate status this plugin does not recognize, instead of throwing, so a caller
+		// that can safely ignore such a certificate (synchronization) is not forced to fail.
+		private static bool TryConvertToKeyfactorStatus(string status, out int keyfactorStatus)
+		{
 			switch ((status ?? string.Empty).ToUpperInvariant())
 			{
 				case "ACTIVE":
 				case "EXPIRED":
 				case "DO_NOT_RENEW":
 				case "TRANSFERRED":
-					return (int)EndEntityStatus.GENERATED;
+					keyfactorStatus = (int)EndEntityStatus.GENERATED;
+					return true;
 
 				case "WAITING":
-					return (int)EndEntityStatus.EXTERNALVALIDATION;
+					keyfactorStatus = (int)EndEntityStatus.EXTERNALVALIDATION;
+					return true;
 
 				case "REVOKED":
-					return (int)EndEntityStatus.REVOKED;
+					keyfactorStatus = (int)EndEntityStatus.REVOKED;
+					return true;
 
 				default:
-					throw new Exception($"Request ID {certId} has unknown status {status}");
+					keyfactorStatus = 0;
+					return false;
 			}
 		}
 

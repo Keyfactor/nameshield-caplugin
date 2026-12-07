@@ -176,6 +176,23 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Client
 		}
 
 		/// <summary>
+		/// Lists the orders of a single certificate. The filter is applied by the server, and again here in case
+		/// the server ignores it, so the result only ever contains orders that reference the certificate.
+		/// </summary>
+		public async Task<ListOrdersResponse> ListOrdersForCertificate(string certificateId)
+		{
+			var orders = await GetAllPages<OrdersData, Order>(
+				$"ssl/v2/orders?page[size]=100&filter[certificate_id]={Uri.EscapeDataString(certificateId)}",
+				$"Error retrieving orders for certificate {certificateId}",
+				page => page.Orders,
+				page => page.Links?.Next);
+			return new ListOrdersResponse
+			{
+				Orders = orders.Where(o => string.Equals(o.Relationships?.Certificate?.Data?.id, certificateId, StringComparison.Ordinal)).ToList()
+			};
+		}
+
+		/// <summary>
 		/// Gets the PEM issued by one specific order. This deliberately does not use orders/{id}/certificate,
 		/// which returns the certificate's current PEM rather than the one this order issued.
 		/// </summary>
