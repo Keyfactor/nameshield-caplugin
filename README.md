@@ -33,10 +33,10 @@
   </a>
 </p>
 
-The Nameshield AnyCA Gateway REST plugin extends the capabilities of Nameshield CA to Keyfactor Command via the Keyfactor AnyCA Gateway REST. The plugin represents a fully featured AnyCA REST Plugin with the following capabilies:
+The Nameshield AnyCA Gateway REST plugin extends the capabilities of Nameshield CA to Keyfactor Command via the Keyfactor AnyCA Gateway REST. The plugin represents a fully featured AnyCA REST Plugin with the following capabilities:
 * SSL Certificate Synchronization
     * All Sync jobs are currently treated as a full sync
-    * Certificates will only syncronize once unless their status changes.  If a certificate is found based on Serial Number for the managed CA, and its status is unchanged, it will be skipped for subsequent syncs to minimize impact on Cert Manager API load
+    * Certificates will only synchronize once unless their status changes.  If a certificate is found based on Serial Number for the managed CA, and its status is unchanged, it will be skipped for subsequent syncs to minimize impact on Cert Manager API load
 * SSL Certificate Enrollment
 * SSL Certificate Revocation
 
