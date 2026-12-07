@@ -23,8 +23,9 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Models
 		[JsonPropertyName("title")]
 		[JsonProperty("title")]
 		public string Title { get; set; }
-		[JsonPropertyName("detail")]
-		[JsonProperty("detail")]
+		[JsonPropertyName("details")]
+		[JsonProperty("details")]
 		public string Detail { get; set; }
+
 	}
 }

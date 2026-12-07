@@ -22,6 +22,12 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Client
 	{
 		private static ILogger Logger => LogHandler.GetClassLogger<NameshieldClient>();
 
+		// Shared across clients; recycling connections periodically lets DNS changes take effect.
+		private static readonly SocketsHttpHandler SharedHandler = new SocketsHttpHandler
+		{
+			PooledConnectionLifetime = TimeSpan.FromMinutes(5)
+		};
+
 		private HttpClient RestClient { get; }
 
 		public NameshieldClient(HttpClient client)
@@ -31,74 +37,87 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Client
 
 		public async Task<ListOrganizationsResponse> ListOrganizations()
 		{
-			var response = await RestClient.GetAsync("ssl/v2/organizations");
-			if (response.IsSuccessStatusCode)
-			{
-				string responseContent = await response.Content.ReadAsStringAsync();
-				Logger.LogTrace($"GET Organizations response: {responseContent}");
-				var responseObj = JsonConvert.DeserializeObject<OrganizationData> (responseContent);
-				return new ListOrganizationsResponse { Organizations = responseObj.Organizations };
-			}
-			else
-			{
-				var errors = JsonConvert.DeserializeObject<ErrorData>(await response.Content.ReadAsStringAsync());
-				throw new Exception($"Error retrieving organizations: {errors.Errors[0].Title} | {errors.Errors[0].Detail}");
-			}
+			var organizations = await GetAllPages<OrganizationData, Organization>(
+				"ssl/v2/organizations",
+				"Error retrieving organizations",
+				page => page.Organizations,
+				page => page.Links?.Next);
+			return new ListOrganizationsResponse { Organizations = organizations };
 		}
 
 		public async Task<ListProductsResponse> ListProducts()
 		{
-			var response = await RestClient.GetAsync("ssl/v2/products");
-			if (response.IsSuccessStatusCode)
-			{
-				string responseContent = await response.Content.ReadAsStringAsync();
-				Logger.LogTrace($"GET Products response: {responseContent}");
-				var responseObj = JsonConvert.DeserializeObject<ProductsData>(responseContent);
-				return new ListProductsResponse { Products = responseObj.Products };
-			}
-			else
-			{
-				var errors = JsonConvert.DeserializeObject<ErrorData>(await response.Content.ReadAsStringAsync());
-				throw new Exception($"Error retrieving product list: {errors.Errors[0].Title} | {errors.Errors[0].Detail}");
-			}
+			var products = await GetAllPages<ProductsData, Product>(
+				"ssl/v2/products",
+				"Error retrieving product list",
+				page => page.Products,
+				page => page.Links?.Next);
+			return new ListProductsResponse { Products = products };
 		}
 
-		public async Task<ListCertificatesResponse> ListCertificates()
+		/// <summary>
+		/// Retrieves every page of a JSON:API list endpoint by following links.next. Only the path and query of
+		/// each next link are used, so requests always go to the configured base address (and the API token is
+		/// never sent to a host named in a response).
+		/// </summary>
+		private async Task<List<TItem>> GetAllPages<TPage, TItem>(
+			string firstUrl,
+			string errorPrefix,
+			Func<TPage, List<TItem>> getItems,
+			Func<TPage, string> getNextLink)
 		{
-			string url = "ssl/v2/certificates?fields[certificate]=status,serial,pem";
-			var response = await RestClient.GetAsync(url);
-			List<Certificate> certList = new List<Certificate>();
-			do
+			var allItems = new List<TItem>();
+			var visited = new HashSet<string>();
+			string url = firstUrl;
+
+			while (!string.IsNullOrEmpty(url))
 			{
-				if (response.IsSuccessStatusCode)
+				if (!visited.Add(url))
 				{
-					string responseContent = await response.Content.ReadAsStringAsync();
-					Logger.LogTrace($"GET Certificates response: {responseContent}");
-					var responseObj = JsonConvert.DeserializeObject<CertificatesData>(responseContent);
-					certList.AddRange(responseObj.Certificates);
-					if (!string.IsNullOrEmpty(responseObj.Links.Next))
-					{
-						Uri uri = new Uri(responseObj.Links.Next);
-						url = uri.PathAndQuery.Substring(1); // remove the leading /
-						response = await RestClient.GetAsync(url);
-					}
-					else
-					{
-						url = null;
-					}
+					throw new Exception($"{errorPrefix}: pagination loop detected at {url}");
+				}
+
+				using var response = await RestClient.GetAsync(url);
+				if (!response.IsSuccessStatusCode)
+				{
+					throw await CreateApiException(response, errorPrefix);
+				}
+
+				string responseContent = await response.Content.ReadAsStringAsync();
+				Logger.LogTrace($"GET {url} response: {responseContent}");
+				var page = JsonConvert.DeserializeObject<TPage>(responseContent);
+				if (page == null)
+				{
+					break;
+				}
+
+				var pageItems = getItems(page);
+				if (pageItems != null)
+				{
+					allItems.AddRange(pageItems);
+				}
+
+				string next = getNextLink(page);
+				if (string.IsNullOrEmpty(next))
+				{
+					url = null;
+				}
+				else if (Uri.TryCreate(next, UriKind.Absolute, out Uri nextUri))
+				{
+					url = nextUri.PathAndQuery.TrimStart('/');
 				}
 				else
 				{
-					var errors = JsonConvert.DeserializeObject<ErrorData>(await response.Content.ReadAsStringAsync());
-					throw new Exception($"Error retrieving certificate list: {errors.Errors[0].Title} | {errors.Errors[0].Detail}");
+					url = next.TrimStart('/');
 				}
-			} while (!string.IsNullOrEmpty(url));
-			return new ListCertificatesResponse { Certificates = certList };
+			}
+
+			return allItems;
 		}
 
 		public async Task<GetCertificateResponse> GetCertificate(string ID)
 		{
-			var response = await RestClient.GetAsync($"ssl/v2/certificates/{ID}?fields[certificate]=status,serial,pem");
+			var response = await RestClient.GetAsync($"ssl/v2/certificates/{ID}?fields[certificate]=status,serial,pem,validity_end,can_renew_at");
 			if (response.IsSuccessStatusCode)
 			{
 				string responseContent = await response.Content.ReadAsStringAsync();
@@ -108,8 +127,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Client
 			}
 			else
 			{
-				var errors = JsonConvert.DeserializeObject<ErrorData>(await response.Content.ReadAsStringAsync());
-				throw new Exception($"Error retrieving certificate: {errors.Errors[0].Title} | {errors.Errors[0].Detail}");
+				throw await CreateApiException(response, "Error retrieving certificate");
 			}
 		}
 
@@ -125,8 +143,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Client
 			}
 			else
 			{
-				var errors = JsonConvert.DeserializeObject<ErrorData>(await response.Content.ReadAsStringAsync());
-				throw new Exception($"Error retrieving certificate product: {errors.Errors[0].Title} | {errors.Errors[0].Detail}");
+				throw await CreateApiException(response, "Error retrieving certificate product");
 			}
 		}
 
@@ -144,8 +161,54 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Client
 			}
 			else
 			{
-				var errors = JsonConvert.DeserializeObject<ErrorData>(await response.Content.ReadAsStringAsync());
-				throw new Exception($"Error requesting certificate: {errors.Errors[0].Title} | {errors.Errors[0].Detail}");
+				throw await CreateApiException(response, "Error requesting certificate");
+			}
+		}
+
+		public async Task<ListOrdersResponse> ListOrders()
+		{
+			var orders = await GetAllPages<OrdersData, Order>(
+				"ssl/v2/orders?page[size]=100",
+				"Error retrieving order list",
+				page => page.Orders,
+				page => page.Links?.Next);
+			return new ListOrdersResponse { Orders = orders };
+		}
+
+		/// <summary>
+		/// Lists the orders of a single certificate. The filter is applied by the server, and again here in case
+		/// the server ignores it, so the result only ever contains orders that reference the certificate.
+		/// </summary>
+		public async Task<ListOrdersResponse> ListOrdersForCertificate(string certificateId)
+		{
+			var orders = await GetAllPages<OrdersData, Order>(
+				$"ssl/v2/orders?page[size]=100&filter[certificate_id]={Uri.EscapeDataString(certificateId)}",
+				$"Error retrieving orders for certificate {certificateId}",
+				page => page.Orders,
+				page => page.Links?.Next);
+			return new ListOrdersResponse
+			{
+				Orders = orders.Where(o => string.Equals(o.Relationships?.Certificate?.Data?.id, certificateId, StringComparison.Ordinal)).ToList()
+			};
+		}
+
+		/// <summary>
+		/// Gets the PEM issued by one specific order. This deliberately does not use orders/{id}/certificate,
+		/// which returns the certificate's current PEM rather than the one this order issued.
+		/// </summary>
+		public async Task<string> GetOrderPem(string orderId)
+		{
+			using var response = await RestClient.GetAsync($"ssl/v2/orders/{orderId}?fields[order]=pem");
+			if (response.IsSuccessStatusCode)
+			{
+				string responseContent = await response.Content.ReadAsStringAsync();
+				Logger.LogTrace($"GET Order PEM response for order {orderId}: {responseContent}");
+				var responseObj = JsonConvert.DeserializeObject<OrderData>(responseContent);
+				return responseObj?.Order?.Attributes?.Pem;
+			}
+			else
+			{
+				throw await CreateApiException(response, $"Error retrieving PEM for order {orderId}");
 			}
 		}
 
@@ -161,8 +224,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Client
 			}
 			else
 			{
-				var errors = JsonConvert.DeserializeObject<ErrorData>(await response.Content.ReadAsStringAsync());
-				throw new Exception($"Error pulling order details: {errors.Errors[0].Title} | {errors.Errors[0].Detail}");
+				throw await CreateApiException(response, "Error pulling order details");
 			}
 		}
 
@@ -177,24 +239,65 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Client
 			}
 			else
 			{
-				var errors = JsonConvert.DeserializeObject<ErrorData>(await response.Content.ReadAsStringAsync());
-				throw new Exception($"Error revoking certificate: {errors.Errors[0].Title} | {errors.Errors[0].Detail}");
+				throw await CreateApiException(response, "Error revoking certificate");
 			}
+		}
+
+		/// <summary>
+		/// Builds an exception for a failed API call. Uses the API's error list when the body is the documented
+		/// JSON error shape; otherwise falls back to the HTTP status so a non-JSON body (e.g. an HTML 502 page)
+		/// doesn't hide the real failure behind a parsing exception.
+		/// </summary>
+		private static async Task<Exception> CreateApiException(HttpResponseMessage response, string prefix)
+		{
+			string statusText = $"HTTP {(int)response.StatusCode} {response.ReasonPhrase}".Trim();
+			string body = null;
+			try
+			{
+				body = await response.Content.ReadAsStringAsync();
+				var errors = JsonConvert.DeserializeObject<ErrorData>(body);
+				if (errors?.Errors != null && errors.Errors.Count > 0)
+				{
+					string details = string.Join("; ", errors.Errors.Select(e => $"{e.Title} | {e.Detail}"));
+					return new Exception($"{prefix}: {details} ({statusText})");
+				}
+			}
+			catch (Newtonsoft.Json.JsonException ex)
+			{
+				Logger.LogDebug($"Could not parse error response body as JSON: {ex.Message}");
+			}
+
+			if (!string.IsNullOrEmpty(body))
+			{
+				Logger.LogTrace($"Unparsed error response body: {body}");
+			}
+			return new Exception($"{prefix}: {statusText}");
 		}
 
 		public static NameshieldClient InitializeClient(NameshieldConfig config)
 		{
 			Logger.MethodEntry(LogLevel.Debug);
 
-			string apiEndpoint = config.ApiUrl;
+			string apiEndpoint = config?.ApiUrl;
+			if (string.IsNullOrWhiteSpace(apiEndpoint))
+			{
+				throw new Exception("ApiUrl is not configured");
+			}
 			if (!apiEndpoint.EndsWith("/"))
 			{
 				apiEndpoint += "/";
 			}
 
-			HttpClient restClient = new HttpClient()
+			Uri baseUri = new Uri(apiEndpoint, UriKind.Absolute);
+			if (baseUri.Scheme != Uri.UriSchemeHttps)
 			{
-				BaseAddress = new Uri(apiEndpoint)
+				throw new Exception($"ApiUrl must use https. Refusing to send the API token to {baseUri.Scheme}://{baseUri.Authority}");
+			}
+
+			// Reuse one pooled handler so each call doesn't open (and leak) its own sockets.
+			HttpClient restClient = new HttpClient(SharedHandler, disposeHandler: false)
+			{
+				BaseAddress = baseUri
 			};
 
 			restClient.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", $"{config.ApiToken}");

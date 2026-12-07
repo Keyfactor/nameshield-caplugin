@@ -14,6 +14,10 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Models
 		[JsonPropertyName("data")]
 		[JsonProperty("data")]
 		public List<Product> Products { get; set; }
+
+		[JsonPropertyName("links")]
+		[JsonProperty("links")]
+		public LinkData Links { get; set; }
 	}
 
 	public class Product
@@ -36,7 +40,8 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Models
 		public bool CanBeOrdered { get; set; }
 		[JsonPropertyName("accept_reissue")]
 		[JsonProperty("accept_reissue")]
-		public bool CanReissue { get; set; }
+		// Nullable so a response that omits the field is not mistaken for "reissue not allowed".
+		public bool? CanReissue { get; set; }
 		[JsonPropertyName("allowed_durations")]
 		[JsonProperty("allowed_durations")]
 		public List<string> Durations { get; set; }
