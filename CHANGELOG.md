@@ -16,3 +16,4 @@
 * Missing template parameters now produce clear errors instead of exceptions  
 * Synchronization now always completes, honors cancellation, and skips a single bad certificate instead of aborting  
 * Organization and product lists are now read across all pages, so accounts with many organizations or products no longer miss entries  
+* Synchronization is now driven by orders: each order's own PEM is retrieved and associated with its Nameshield certificate, so renewed and reissued certificates are synchronized as separate certificates  

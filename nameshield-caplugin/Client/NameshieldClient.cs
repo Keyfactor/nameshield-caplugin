@@ -55,16 +55,6 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Client
 			return new ListProductsResponse { Products = products };
 		}
 
-		public async Task<ListCertificatesResponse> ListCertificates()
-		{
-			var certList = await GetAllPages<CertificatesData, Certificate>(
-				"ssl/v2/certificates?fields[certificate]=status,serial,pem",
-				"Error retrieving certificate list",
-				page => page.Certificates,
-				page => page.Links?.Next);
-			return new ListCertificatesResponse { Certificates = certList };
-		}
-
 		/// <summary>
 		/// Retrieves every page of a JSON:API list endpoint by following links.next. Only the path and query of
 		/// each next link are used, so requests always go to the configured base address (and the API token is
@@ -172,6 +162,36 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Client
 			else
 			{
 				throw await CreateApiException(response, "Error requesting certificate");
+			}
+		}
+
+		public async Task<ListOrdersResponse> ListOrders()
+		{
+			var orders = await GetAllPages<OrdersData, Order>(
+				"ssl/v2/orders?page[size]=100",
+				"Error retrieving order list",
+				page => page.Orders,
+				page => page.Links?.Next);
+			return new ListOrdersResponse { Orders = orders };
+		}
+
+		/// <summary>
+		/// Gets the PEM issued by one specific order. This deliberately does not use orders/{id}/certificate,
+		/// which returns the certificate's current PEM rather than the one this order issued.
+		/// </summary>
+		public async Task<string> GetOrderPem(string orderId)
+		{
+			using var response = await RestClient.GetAsync($"ssl/v2/orders/{orderId}?fields[order]=pem");
+			if (response.IsSuccessStatusCode)
+			{
+				string responseContent = await response.Content.ReadAsStringAsync();
+				Logger.LogTrace($"GET Order PEM response for order {orderId}: {responseContent}");
+				var responseObj = JsonConvert.DeserializeObject<OrderData>(responseContent);
+				return responseObj?.Order?.Attributes?.Pem;
+			}
+			else
+			{
+				throw await CreateApiException(response, $"Error retrieving PEM for order {orderId}");
 			}
 		}
 

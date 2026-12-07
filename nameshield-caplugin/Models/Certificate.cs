@@ -25,17 +25,6 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Models
 		public string Next { get; set; }
 	}
 
-	public class CertificatesData
-	{
-		[JsonPropertyName("data")]
-		[JsonProperty("data")]
-		public List<Certificate> Certificates { get; set; }
-
-		[JsonPropertyName("links")]
-		[JsonProperty("links")]
-		public LinkData Links { get; set; }
-	}
-
 	public class Certificate
 	{
 		[JsonPropertyName("id")]
