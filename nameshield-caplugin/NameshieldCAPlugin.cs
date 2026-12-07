@@ -98,7 +98,8 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 			}
 			var lifetime = GetRequiredParameter(productInfo, Constants.Config.Template.LIFETIME);
 
-			CertificateRequest request = new CertificateRequest();
+			// Fully qualified: System.Security.Cryptography.X509Certificates also defines a CertificateRequest.
+			Keyfactor.Extensions.CAPlugin.Nameshield.API.CertificateRequest request = new Keyfactor.Extensions.CAPlugin.Nameshield.API.CertificateRequest();
 			request.data.type = "order";
 			
 			request.data.attributes.csr = csr;
