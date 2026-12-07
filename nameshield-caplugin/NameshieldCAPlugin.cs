@@ -360,7 +360,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 			_logger.MethodExit(LogLevel.Debug);
 			if (errors.Any(s => !string.IsNullOrEmpty(s)))
 			{
-				throw new Exception(string.Join("|", errors.All(s => !string.IsNullOrEmpty(s))));
+				throw new Exception(string.Join("|", errors.Where(s => !string.IsNullOrEmpty(s))));
 			}
 		}
 
@@ -410,7 +410,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 
 		private static string ValidateConfigurationKey(Dictionary<string, object> connectionInfo, string key)
 		{
-			if (!connectionInfo.TryGetValue(key, out object tempValue) && tempValue != null)
+			if (!connectionInfo.TryGetValue(key, out object tempValue) || string.IsNullOrWhiteSpace(tempValue?.ToString()))
 			{
 				return $"{key} is a required configuration value";
 			}
