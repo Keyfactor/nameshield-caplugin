@@ -37,69 +37,92 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Client
 
 		public async Task<ListOrganizationsResponse> ListOrganizations()
 		{
-			var response = await RestClient.GetAsync("ssl/v2/organizations");
-			if (response.IsSuccessStatusCode)
-			{
-				string responseContent = await response.Content.ReadAsStringAsync();
-				Logger.LogTrace($"GET Organizations response: {responseContent}");
-				var responseObj = JsonConvert.DeserializeObject<OrganizationData> (responseContent);
-				return new ListOrganizationsResponse { Organizations = responseObj.Organizations };
-			}
-			else
-			{
-				throw await CreateApiException(response, "Error retrieving organizations");
-			}
+			var organizations = await GetAllPages<OrganizationData, Organization>(
+				"ssl/v2/organizations",
+				"Error retrieving organizations",
+				page => page.Organizations,
+				page => page.Links?.Next);
+			return new ListOrganizationsResponse { Organizations = organizations };
 		}
 
 		public async Task<ListProductsResponse> ListProducts()
 		{
-			var response = await RestClient.GetAsync("ssl/v2/products");
-			if (response.IsSuccessStatusCode)
-			{
-				string responseContent = await response.Content.ReadAsStringAsync();
-				Logger.LogTrace($"GET Products response: {responseContent}");
-				var responseObj = JsonConvert.DeserializeObject<ProductsData>(responseContent);
-				return new ListProductsResponse { Products = responseObj.Products };
-			}
-			else
-			{
-				throw await CreateApiException(response, "Error retrieving product list");
-			}
+			var products = await GetAllPages<ProductsData, Product>(
+				"ssl/v2/products",
+				"Error retrieving product list",
+				page => page.Products,
+				page => page.Links?.Next);
+			return new ListProductsResponse { Products = products };
 		}
 
 		public async Task<ListCertificatesResponse> ListCertificates()
 		{
-			string url = "ssl/v2/certificates?fields[certificate]=status,serial,pem";
-			var response = await RestClient.GetAsync(url);
-			List<Certificate> certList = new List<Certificate>();
-			do
+			var certList = await GetAllPages<CertificatesData, Certificate>(
+				"ssl/v2/certificates?fields[certificate]=status,serial,pem",
+				"Error retrieving certificate list",
+				page => page.Certificates,
+				page => page.Links?.Next);
+			return new ListCertificatesResponse { Certificates = certList };
+		}
+
+		/// <summary>
+		/// Retrieves every page of a JSON:API list endpoint by following links.next. Only the path and query of
+		/// each next link are used, so requests always go to the configured base address (and the API token is
+		/// never sent to a host named in a response).
+		/// </summary>
+		private async Task<List<TItem>> GetAllPages<TPage, TItem>(
+			string firstUrl,
+			string errorPrefix,
+			Func<TPage, List<TItem>> getItems,
+			Func<TPage, string> getNextLink)
+		{
+			var allItems = new List<TItem>();
+			var visited = new HashSet<string>();
+			string url = firstUrl;
+
+			while (!string.IsNullOrEmpty(url))
 			{
-				if (response.IsSuccessStatusCode)
+				if (!visited.Add(url))
 				{
-					string responseContent = await response.Content.ReadAsStringAsync();
-					Logger.LogTrace($"GET Certificates response: {responseContent}");
-					var responseObj = JsonConvert.DeserializeObject<CertificatesData>(responseContent);
-					if (responseObj.Certificates != null)
-					{
-						certList.AddRange(responseObj.Certificates);
-					}
-					if (!string.IsNullOrEmpty(responseObj.Links?.Next))
-					{
-						Uri uri = new Uri(responseObj.Links.Next);
-						url = uri.PathAndQuery.Substring(1); // remove the leading /
-						response = await RestClient.GetAsync(url);
-					}
-					else
-					{
-						url = null;
-					}
+					throw new Exception($"{errorPrefix}: pagination loop detected at {url}");
+				}
+
+				using var response = await RestClient.GetAsync(url);
+				if (!response.IsSuccessStatusCode)
+				{
+					throw await CreateApiException(response, errorPrefix);
+				}
+
+				string responseContent = await response.Content.ReadAsStringAsync();
+				Logger.LogTrace($"GET {url} response: {responseContent}");
+				var page = JsonConvert.DeserializeObject<TPage>(responseContent);
+				if (page == null)
+				{
+					break;
+				}
+
+				var pageItems = getItems(page);
+				if (pageItems != null)
+				{
+					allItems.AddRange(pageItems);
+				}
+
+				string next = getNextLink(page);
+				if (string.IsNullOrEmpty(next))
+				{
+					url = null;
+				}
+				else if (Uri.TryCreate(next, UriKind.Absolute, out Uri nextUri))
+				{
+					url = nextUri.PathAndQuery.TrimStart('/');
 				}
 				else
 				{
-					throw await CreateApiException(response, "Error retrieving certificate list");
+					url = next.TrimStart('/');
 				}
-			} while (!string.IsNullOrEmpty(url));
-			return new ListCertificatesResponse { Certificates = certList };
+			}
+
+			return allItems;
 		}
 
 		public async Task<GetCertificateResponse> GetCertificate(string ID)

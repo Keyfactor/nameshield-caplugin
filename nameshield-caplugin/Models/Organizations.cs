@@ -14,6 +14,10 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Models
 		[JsonPropertyName("data")]
 		[JsonProperty("data")]
 		public List<Organization> Organizations { get; set; }
+
+		[JsonPropertyName("links")]
+		[JsonProperty("links")]
+		public LinkData Links { get; set; }
 	}
 
 	public class Organization
