@@ -15,3 +15,4 @@
 * API error responses now include the details field, and non-JSON error responses report the HTTP status  
 * Missing template parameters now produce clear errors instead of exceptions  
 * Synchronization now always completes, honors cancellation, and skips a single bad certificate instead of aborting  
+* Organization and product lists are now read across all pages, so accounts with many organizations or products no longer miss entries  
