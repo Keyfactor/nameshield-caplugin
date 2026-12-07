@@ -23,17 +23,9 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield.Models
 		[JsonPropertyName("title")]
 		[JsonProperty("title")]
 		public string Title { get; set; }
-		// The Nameshield OpenAPI spec names this field "details" (plural).
 		[JsonPropertyName("details")]
 		[JsonProperty("details")]
 		public string Detail { get; set; }
 
-		// Tolerate the singular "detail" (standard JSON:API) in case some endpoints use it.
-		[JsonPropertyName("detail")]
-		[JsonProperty("detail")]
-		private string DetailSingular
-		{
-			set { Detail ??= value; }
-		}
 	}
 }
