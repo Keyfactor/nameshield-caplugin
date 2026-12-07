@@ -16,3 +16,5 @@
 * Missing template parameters now produce clear errors instead of exceptions  
 * Synchronization now always completes, honors cancellation, and skips a single bad certificate instead of aborting  
 * Organization and product lists are now read across all pages, so accounts with many organizations or products no longer miss entries  
+* Looking up a certificate that is still awaiting issuance now returns a pending status instead of an error  
+* Synchronization now fails with an error when every certificate it attempted failed, instead of reporting success  

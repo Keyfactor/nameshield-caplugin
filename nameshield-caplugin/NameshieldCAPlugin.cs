@@ -251,16 +251,23 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 			EnsureEnabled();
 			NameshieldClient client = NameshieldClient.InitializeClient(_config);
 			var idParts = caRequestID.Split('-').ToList();
-			if (idParts.Count == 1)
-			{
-				_logger.LogWarning($"Order {caRequestID} is still awaiting delivery.");
-				throw new Exception($"Unable to retrieve certificate for order {caRequestID} as it is still awaiting delivery. The certificate will be picked up by a future sync once it is issued.");
-			}
+			// A request ID with no serial part belongs to an order that was not yet delivered when it was enrolled.
+			bool awaitingDelivery = idParts.Count == 1;
 			string certId = idParts[0];
 			var cert = Task.Run(async () => await client.GetCertificate(certId)).Result;
-			var certProduct = Task.Run(async () => await client.GetCertificateProduct(certId)).Result;
 
 			int status = ConvertToKeyfactorStatus(cert.Certificate.Attributes.Status, certId);
+			if (awaitingDelivery && status == (int)EndEntityStatus.EXTERNALVALIDATION)
+			{
+				_logger.LogInformation($"Order {caRequestID} is still awaiting delivery. It will be picked up by a future sync once it is issued.");
+				return new AnyCAPluginCertificate()
+				{
+					CARequestID = caRequestID,
+					Status = status
+				};
+			}
+
+			var certProduct = Task.Run(async () => await client.GetCertificateProduct(certId)).Result;
 
 			return new AnyCAPluginCertificate()
 			{
@@ -351,6 +358,9 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 			try
 			{
 				var certs = Task.Run(async () => await client.ListCertificates()).Result;
+				int added = 0;
+				int failed = 0;
+				string firstError = null;
 
 				foreach (var cert in certs.Certificates)
 				{
@@ -383,12 +393,22 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 						};
 
 						blockingBuffer.Add(newCert);
+						added++;
 					}
 					catch (Exception ex) when (ex is not OperationCanceledException)
 					{
 						// One bad certificate (e.g. an unknown status) must not abort the whole sync.
+						failed++;
+						firstError ??= ex.Message;
 						_logger.LogError($"Skipping certificate {cert.Id} during synchronization: {ex.Message}");
 					}
+				}
+
+				_logger.LogInformation($"Synchronization finished: {added} certificate(s) returned, {failed} failed.");
+				if (failed > 0 && added == 0)
+				{
+					// Nothing succeeded, so this looks like a systemic problem rather than one bad certificate.
+					throw new Exception($"Synchronization failed for all {failed} certificate(s) it attempted. First error: {firstError}");
 				}
 			}
 			finally
