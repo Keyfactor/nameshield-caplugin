@@ -285,6 +285,7 @@ namespace Keyfactor.Extensions.CAPlugin.Nameshield
 			{
 				_logger.LogWarning($"The CA is currently in the Disabled state. It must be Enabled to perform operations. Skipping connectivity test...");
 				_logger.MethodExit(LogLevel.Debug);
+				return;
 			}
 
 			try
